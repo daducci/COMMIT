@@ -53,6 +53,7 @@ jobs:
         run: |
           echo "Run tests"
           python test_demo.py
+          python test_trx.py
         continue-on-error: true
       - name: Check on failures
         if: steps.run_test.outcome != 'success'
