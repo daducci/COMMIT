@@ -581,172 +581,331 @@ unsigned long long int offset, int idx, unsigned int startpos, unsigned int endp
 /********************************************************************************************************************/
 /*                                                 fiberForwardModel                                                */
 /********************************************************************************************************************/
+
+/* lineMeet - intersection of the lines (p1,d1) and (p2,d2), unit directions; midpoint of closest approach if skew  */
+static inline void lineMeet( const Vector<double>& p1, const Vector<double>& d1,
+                             const Vector<double>& p2, const Vector<double>& d2, Vector<double>& o )
+{
+    double wx = p1.x-p2.x, wy = p1.y-p2.y, wz = p1.z-p2.z;
+    double b = d1.x*d2.x + d1.y*d2.y + d1.z*d2.z;
+    double d = d1.x*wx   + d1.y*wy   + d1.z*wz;
+    double e = d2.x*wx   + d2.y*wy   + d2.z*wz;
+    double den = 1.0 - b*b;
+    if ( den < 1e-8 ) // (nearly) parallel lines
+    {
+        o.x = 0.5*( p1.x + p2.x );
+        o.y = 0.5*( p1.y + p2.y );
+        o.z = 0.5*( p1.z + p2.z );
+        return;
+    }
+    double s = (b*e - d)/den, t = (e - b*d)/den;
+    o.x = 0.5*( (p1.x + s*d1.x) + (p2.x + t*d2.x) );
+    o.y = 0.5*( (p1.y + s*d1.y) + (p2.y + t*d2.y) );
+    o.z = 0.5*( (p1.z + s*d1.z) + (p2.z + t*d2.z) );
+}
+
 void fiberForwardModel( float fiber[3][MAX_FIB_LEN], unsigned int pts, int nReplicas, double* ptrBlurRho, double* ptrBlurAngle, double* ptrBlurWeights, bool doApplyBlur, short* ptrHashTable, vector<Vector<double>>& P )
 {
-    thread_local static Vector<double> S1, S2, S1m, S2m, P_old, P_int, q, n, nr, qxn, qxqxn;
-    thread_local static Vector<double> vox, vmin, vmax, dir1, dir2;
-    thread_local static double         len, t, alpha, w, R, dot;
-    thread_local static int            i, j, k;
+    thread_local static Vector<double> S1, S2, S1m, S2m, P_old, P_int, q, n, nr, qxn, qxqxn, E;
+    thread_local static Vector<double> vmin, vmax, dir1, n0;
+    thread_local static double len, t, alpha, w, R, dot, sl;
+    thread_local static int i, j, k, M, nOut; // M = state of the current replica: 0 clean (nothing removed yet), >0 stack size; nOut : number of points of the final replica
+    // scratch buffers, all of size pts and shared by the replicas (one replica at a time)
+    // D[i]  : unit direction of segment (i-1 -> i) (line i)
+    // Npl[i]: normal of the plane at point i, already divided by dot(dir1, n)
+    // V[i]  : "true" mitre vertices of the current replica (never clipped)
+    // Out[j]: final polyline of the current replica
+    // L[j]  : stack of the surviving offset-line ids of the current replica
+    thread_local static vector<Vector<double>> D, Npl, V, Out;
+    thread_local static vector<int> L;
+    const double EPS = 1e-2; // min signed length of a surviving offset line (mm) TODO: set it equal to the minimum segment length?
 
     FiberLen = 0.0;
     FiberLenTot = 0.0;
     FiberSegments.clear();
+
     if ( pts <= 2 )
         return;
 
-    // create duplicate points on circles
-    S1.x = fiber[0][0]+fiberShiftXmm;
-    S1.y = fiber[1][0]+fiberShiftYmm;
-    S1.z = fiber[2][0]+fiberShiftZmm;
-    dir2.x = (fiber[0][1]+fiberShiftXmm) - S1.x;
-    dir2.y = (fiber[1][1]+fiberShiftYmm) - S1.y;
-    dir2.z = (fiber[2][1]+fiberShiftZmm) - S1.z;
-    dir2.Normalize();
-    n.x = dir2.y-dir2.z;
-    n.y = dir2.z-dir2.x;
-    n.z = dir2.x-dir2.y;
-    n.Normalize();
+    // does any active replica need the offset geometry (rho != 0)? If not, phase 1 and its buffers are not needed
+    bool needMitre = false;
+    for(k=0; k<nReplicas; k++)
+    {
+        if ( !doApplyBlur && k>0 )
+            break;
+        if ( ptrBlurWeights[k] >= 1e-3 && ptrBlurRho[k] != 0.0 )
+        {
+            needMitre = true;
+            break;
+        }
+    }
 
-    // duplicate first point and move to corresponding grid locations
+    // resize each buffer only when the current streamline needs more room than it already has
+    if ( Out.size() < (size_t)pts )
+        Out.resize( pts );
+    if ( needMitre && D.size() < (size_t)pts )
+    {
+        D.resize( pts );
+        Npl.resize( pts );
+        V.resize( pts );
+        L.resize( pts );
+    }
+    Vector<double>* Ok = Out.data();
+    Vector<double>* Vk = V.data();
+    int*            Lk = L.data();
+
+    /* ---------- phase 1: quantities that do not depend on the replica ---------- */
+    if ( needMitre )
+    {
+        S1.x = fiber[0][0]+fiberShiftXmm;
+        S1.y = fiber[1][0]+fiberShiftYmm;
+        S1.z = fiber[2][0]+fiberShiftZmm;
+        // compute the direction of the segments
+        for(i=1; i<pts ;i++)
+        {
+            S2.x = fiber[0][i]+fiberShiftXmm;
+            S2.y = fiber[1][i]+fiberShiftYmm;
+            S2.z = fiber[2][i]+fiberShiftZmm;
+            dir1.x = S2.x - S1.x;
+            dir1.y = S2.y - S1.y;
+            dir1.z = S2.z - S1.z;
+            dir1.Normalize();
+            D[i] = dir1;
+            S1 = S2;
+        }
+        // compute the normal of the planes
+        for(i=1; i<pts ;i++)
+        {
+            const Vector<double>& d1 = D[i];
+            const Vector<double>& d2 = ( i == pts-1 ) ? D[i] : D[i+1];
+            n.x = 0.5*(d1.x+d2.x);
+            n.y = 0.5*(d1.y+d2.y);
+            n.z = 0.5*(d1.z+d2.z);
+
+            // normalize to avoid computations later on
+            dot = d1.x*n.x + d1.y*n.y + d1.z*n.z;
+            if ( dot < 1e-6 ) dot = 1e-6; // avoid division by 0 (when streamline makes a almost complete U-turn)
+            Npl[i].x = n.x / dot;
+            Npl[i].y = n.y / dot;
+            Npl[i].z = n.z / dot;
+        }
+
+        // normal to the first direction (same for all replicas)
+        n0.x = D[1].y - D[1].z;
+        n0.y = D[1].z - D[1].x;
+        n0.z = D[1].x - D[1].y;
+        n0.Normalize();
+
+        // first point of the streamline (unrotated)
+        S1.x = fiber[0][0]+fiberShiftXmm;
+        S1.y = fiber[1][0]+fiberShiftYmm;
+        S1.z = fiber[2][0]+fiberShiftZmm;
+    }
+
+    /* ---------- phase 2: one replica at a time ---------- */
     for(k=0; k<nReplicas ;k++)
     {
         if ( !doApplyBlur && k>0 )
             continue;
+        if ( ptrBlurWeights[k] < 1e-3 ) // inactive replica
+            continue;
+
         R = ptrBlurRho[k];
-        alpha = ptrBlurAngle[k];
 
-        // quaternion (q.x, q.y, q.z, w) for rotation
-        w = sin(alpha/2.0);
-        q.x = dir2.x * w;
-        q.y = dir2.y * w;
-        q.z = dir2.z * w;
-        w = cos(alpha/2.0);
-
-        // rotate the segment's normal
-        qxn.x = 2.0 * ( q.y * n.z - q.z * n.y );
-        qxn.y = 2.0 * ( q.z * n.x - q.x * n.z );
-        qxn.z = 2.0 * ( q.x * n.y - q.y * n.x );
-        qxqxn.x = q.y * qxn.z - q.z * qxn.y;
-        qxqxn.y = q.z * qxn.x - q.x * qxn.z;
-        qxqxn.z = q.x * qxn.y - q.y * qxn.x;
-        nr.x = n.x + w * qxn.x + qxqxn.x;
-        nr.y = n.y + w * qxn.y + qxqxn.y;
-        nr.z = n.z + w * qxn.z + qxqxn.z;
-        nr.Normalize();
-
-        // move first point to corresponding grid location
-        S2.x = S1.x + R*nr.x;
-        S2.y = S1.y + R*nr.y;
-        S2.z = S1.z + R*nr.z;
-        P[k] = S2;
-    }
-
-    // move all remaining points
-    for(i=1; i<pts ;i++)
-    {
-        /* get the intersection plane */
-        // S2 = point on plane
-        S2.x = fiber[0][i]+fiberShiftXmm;
-        S2.y = fiber[1][i]+fiberShiftYmm;
-        S2.z = fiber[2][i]+fiberShiftZmm;
-
-        // n = normal to plane
-        dir1.x = S2.x - (fiber[0][i-1]+fiberShiftXmm);
-        dir1.y = S2.y - (fiber[1][i-1]+fiberShiftYmm);
-        dir1.z = S2.z - (fiber[2][i-1]+fiberShiftZmm);
-        dir1.Normalize();
-        if ( i == pts-1 )
+        if ( R == 0.0 )
         {
-            dir2.x = dir1.x;
-            dir2.y = dir1.y;
-            dir2.z = dir1.z;
-        } else {
-            dir2.x = (fiber[0][i+1]+fiberShiftXmm) - S2.x;
-            dir2.y = (fiber[1][i+1]+fiberShiftYmm) - S2.y;
-            dir2.z = (fiber[2][i+1]+fiberShiftZmm) - S2.z;
-            dir2.Normalize();
-        }
-        n.x = 0.5*(dir1.x+dir2.x);
-        n.y = 0.5*(dir1.y+dir2.y);
-        n.z = 0.5*(dir1.z+dir2.z);
-
-        // normalize to avoid computations later on
-        dot = dir1.x*n.x + dir1.y*n.y + dir1.z*n.z;
-        n.x /= dot;
-        n.y /= dot;
-        n.z /= dot;
-
-        /* translate points */
-        for(k=0; k<nReplicas ;k++)
-        {
-            if ( !doApplyBlur && k>0 )
-                continue;
-
-            if ( ptrBlurWeights[k] < 1e-3 )
-                continue;
-
-            P_old.x = P[k].x;
-            P_old.y = P[k].y;
-            P_old.z = P[k].z;
-            len = (S2.x-P_old.x)*n.x + (S2.y-P_old.y)*n.y + (S2.z-P_old.z)*n.z;
-            if ( len>0 )
+            // the centroid itself: no offset, no clipping
+            for(j=0; j<(int)pts ;j++)
             {
-                P[k].x += dir1.x * len;
-                P[k].y += dir1.y * len;
-                P[k].z += dir1.z * len;
+                Ok[j].x = fiber[0][j]+fiberShiftXmm;
+                Ok[j].y = fiber[1][j]+fiberShiftYmm;
+                Ok[j].z = fiber[2][j]+fiberShiftZmm;
+            }
+            nOut = pts;
+        }
+        else
+        {
+            alpha = ptrBlurAngle[k];
 
-                /* save segment */
-                if ( doIntersect==false )
-                    segmentForwardModel( P_old, P[k], k, ptrBlurWeights[k], ptrHashTable );
-                else
-                {
-                    S1m.x = P_old.x;
-                    S1m.y = P_old.y;
-                    S1m.z = P_old.z;
-                    S2m.x = P[k].x;
-                    S2m.y = P[k].y;
-                    S2m.z = P[k].z;
-                    while( 1 )
+            // quaternion (q.x, q.y, q.z, w) for rotation around the first direction
+            w = sin(alpha/2.0);
+            q.x = D[1].x * w;
+            q.y = D[1].y * w;
+            q.z = D[1].z * w;
+            w = cos(alpha/2.0);
+
+            // rotate the segment's normal
+            qxn.x = 2.0 * ( q.y * n0.z - q.z * n0.y );
+            qxn.y = 2.0 * ( q.z * n0.x - q.x * n0.z );
+            qxn.z = 2.0 * ( q.x * n0.y - q.y * n0.x );
+            qxqxn.x = q.y * qxn.z - q.z * qxn.y;
+            qxqxn.y = q.z * qxn.x - q.x * qxn.z;
+            qxqxn.z = q.x * qxn.y - q.y * qxn.x;
+            nr.x = n0.x + w * qxn.x + qxqxn.x;
+            nr.y = n0.y + w * qxn.y + qxqxn.y;
+            nr.z = n0.z + w * qxn.z + qxqxn.z;
+            nr.Normalize();
+
+            // move first point to corresponding grid location
+            Vk[0].x = S1.x + R*nr.x;
+            Vk[0].y = S1.y + R*nr.y;
+            Vk[0].z = S1.z + R*nr.z;
+            Ok[0] = Vk[0];
+            nOut = 1;
+            M = 0; // 0 = clean (nothing removed yet), >0 = stack size
+
+            // move all remaining points
+            for(i=1; i<pts ;i++)
+            {
+                // S2 = point on the plane
+                S2.x = fiber[0][i]+fiberShiftXmm;
+                S2.y = fiber[1][i]+fiberShiftYmm;
+                S2.z = fiber[2][i]+fiberShiftZmm;
+
+                const Vector<double>& d1 = D[i];
+                const Vector<double>& np = Npl[i];
+                Vector<double>& Pn = Vk[i];
+
+                // true mitre vertex of the offset lines i and i+1: ALWAYS advance, never skip
+                P_old.x = Vk[i-1].x;
+                P_old.y = Vk[i-1].y;
+                P_old.z = Vk[i-1].z;
+                len = (S2.x-P_old.x)*np.x + (S2.y-P_old.y)*np.y + (S2.z-P_old.z)*np.z;
+                Pn.x = P_old.x + d1.x * len;
+                Pn.y = P_old.y + d1.y * len;
+                Pn.z = P_old.z + d1.z * len;
+
+                if ( M == 0 )
+                { // normal case: nothing removed yet
+                    if ( len > EPS ) // no need for correction (common case)
                     {
-                        len = sqrt( pow(S2m.x-S1m.x,2) + pow(S2m.y-S1m.y,2) + pow(S2m.z-S1m.z,2) ); // in mm
-                        if ( len <= minSegLen )
-                            break;
-
-                        if ( floor(S1m.x/pixdim.x)==floor(S2m.x/pixdim.x) &&
-                            floor(S1m.y/pixdim.y)==floor(S2m.y/pixdim.y) &&
-                            floor(S1m.z/pixdim.z)==floor(S2m.z/pixdim.z)
-                            )
-                        {
-                            // same voxel, no need to compute intersections
-                            segmentForwardModel( S1m, S2m, k, ptrBlurWeights[k], ptrHashTable );
-                            break;
-                        }
-
-                        // compute AABB of the first point (in mm)
-                        vmin.x = floor( (S1m.x + 1e-6*dir1.x)/pixdim.x ) * pixdim.x;
-                        vmin.y = floor( (S1m.y + 1e-6*dir1.y)/pixdim.y ) * pixdim.y;
-                        vmin.z = floor( (S1m.z + 1e-6*dir1.z)/pixdim.z ) * pixdim.z;
-                        vmax.x = vmin.x + pixdim.x;
-                        vmax.y = vmin.y + pixdim.y;
-                        vmax.z = vmin.z + pixdim.z;
-
-                        if ( rayBoxIntersection( S1m, dir1, vmin, vmax, t ) && t>0 && t<len )
-                        {
-                            // add the portion S1P, and then reiterate
-                            P_int.x = S1m.x + t*dir1.x;
-                            P_int.y = S1m.y + t*dir1.y;
-                            P_int.z = S1m.z + t*dir1.z;
-                            segmentForwardModel( S1m, P_int, k, ptrBlurWeights[k], ptrHashTable );
-                            S1m.x = P_int.x;
-                            S1m.y = P_int.y;
-                            S1m.z = P_int.z;
-                        }
+                        Ok[i] = Pn;
+                        if ( i == pts-1 ) nOut = pts;
+                        continue;
+                    }
+                    // else = first reversed (bad) line: this replica needs clipping for the first time
+                    M = i; // change state to "clipped"
+                    for(j=0; j<M ;j++) Lk[j] = j+1; // materialise the id stack (until now it was implicit: lines 1..i)
+                }
+                else
+                { // clipped: top line = Lk[M-1], starting at Ok[M-1]
+                    const Vector<double>& dt = D[ Lk[M-1] ];
+                    const Vector<double>& st = Ok[M-1];
+                    sl = (Pn.x-st.x)*dt.x + (Pn.y-st.y)*dt.y + (Pn.z-st.z)*dt.z;
+                    if ( sl > EPS || ( i == pts-1 && M == 1 ) ) // the last remaining line is never dropped
+                    {
+                        Ok[M] = Pn;
+                        if ( i == pts-1 )
+                            nOut = M+1;
                         else
                         {
-                            // add the segment S1S2 and stop iterating
-                            segmentForwardModel( S1m, S2m, k, ptrBlurWeights[k], ptrHashTable );
-                            break;
+                            Lk[M] = i+1;
+                            ++M;
                         }
+                        continue;
+                    }
+                }
+
+                // ---- top line is reversed -> pop it (and any further reversed ones) ----
+                E = Pn; // end vertex of the top line
+                while( 1 )
+                {
+                    if ( --M == 0 ) break; // next line starts at the first point Ok[0]
+                    if ( i < pts-1 )  // new end of the new top = meet with line i+1
+                        lineMeet( Vk[ Lk[M-1] ], D[ Lk[M-1] ], Pn, D[i+1], E );
+                    const Vector<double>& dt2 = D[ Lk[M-1] ];
+                    const Vector<double>& st2 = Ok[M-1];
+                    sl = (E.x-st2.x)*dt2.x + (E.y-st2.y)*dt2.y + (E.z-st2.z)*dt2.z;
+                    if ( sl > EPS || ( i == pts-1 && M == 1 ) ) break;
+                }
+
+                if ( i == pts-1 )
+                {
+                    Ok[M] = Pn;
+                    nOut = M+1;
+                }
+                else
+                {
+                    if ( M > 0 ) Ok[M] = E;
+                    Lk[M] = i+1; // push line i+1
+                    ++M;
+                }
+            }
+        }
+
+        /* save segments of the final replica k */
+        for(j=1; j<nOut; j++)
+        {
+            P_old.x = Ok[j-1].x;
+            P_old.y = Ok[j-1].y;
+            P_old.z = Ok[j-1].z;
+
+            P[k].x = Ok[j].x;
+            P[k].y = Ok[j].y;
+            P[k].z = Ok[j].z;
+
+            // direction of the segment (the clipped segment lies on one offset line)
+            dir1.x = P[k].x - P_old.x;
+            dir1.y = P[k].y - P_old.y;
+            dir1.z = P[k].z - P_old.z;
+            len = dir1.norm();
+            if ( len <= 0 )
+                continue;
+            dir1.Normalize();
+
+            // original code from here on
+            if ( doIntersect==false )
+                segmentForwardModel( P_old, P[k], k, ptrBlurWeights[k], ptrHashTable );
+            else
+            {
+                S1m.x = P_old.x;
+                S1m.y = P_old.y;
+                S1m.z = P_old.z;
+
+                S2m.x = P[k].x;
+                S2m.y = P[k].y;
+                S2m.z = P[k].z;
+
+                while( 1 )
+                {
+                    len = sqrt( pow(S2m.x-S1m.x,2) + pow(S2m.y-S1m.y,2) + pow(S2m.z-S1m.z,2) ); // in mm
+                    if ( len <= minSegLen )
+                        break;
+
+                    if ( floor(S1m.x/pixdim.x)==floor(S2m.x/pixdim.x) &&
+                         floor(S1m.y/pixdim.y)==floor(S2m.y/pixdim.y) &&
+                         floor(S1m.z/pixdim.z)==floor(S2m.z/pixdim.z)
+                       )
+                    {
+                        // same voxel, no need to compute intersections
+                        segmentForwardModel( S1m, S2m, k, ptrBlurWeights[k], ptrHashTable );
+                        break;
+                    }
+
+                    // compute AABB of the first point (in mm)
+                    vmin.x = floor( (S1m.x + 1e-6*dir1.x)/pixdim.x ) * pixdim.x;
+                    vmin.y = floor( (S1m.y + 1e-6*dir1.y)/pixdim.y ) * pixdim.y;
+                    vmin.z = floor( (S1m.z + 1e-6*dir1.z)/pixdim.z ) * pixdim.z;
+                    vmax.x = vmin.x + pixdim.x;
+                    vmax.y = vmin.y + pixdim.y;
+                    vmax.z = vmin.z + pixdim.z;
+
+                    if ( rayBoxIntersection( S1m, dir1, vmin, vmax, t ) && t>0 && t<len )
+                    {
+                        // add the portion S1P, and then reiterate
+                        P_int.x = S1m.x + t*dir1.x;
+                        P_int.y = S1m.y + t*dir1.y;
+                        P_int.z = S1m.z + t*dir1.z;
+                        segmentForwardModel( S1m, P_int, k, ptrBlurWeights[k], ptrHashTable );
+                        S1m.x = P_int.x;
+                        S1m.y = P_int.y;
+                        S1m.z = P_int.z;
+                    }
+                    else
+                    {
+                        // add the segment S1S2 and stop iterating
+                        segmentForwardModel( S1m, S2m, k, ptrBlurWeights[k], ptrHashTable );
+                        break;
                     }
                 }
             }
