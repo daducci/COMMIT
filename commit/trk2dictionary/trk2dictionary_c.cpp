@@ -1,5 +1,8 @@
 #include <stdio.h>
 #include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <cmath>
 #include <string>
 #include <map>
 #include <vector>
@@ -88,14 +91,16 @@ int verbosity = 0;
 bool rayBoxIntersection( Vector<double>& origin, Vector<double>& direction, Vector<double>& vmin, Vector<double>& vmax, double & t);
 void fiberForwardModel( float fiber[3][MAX_FIB_LEN], unsigned int pts, int nReplicas, double* ptrBlurRho, double* ptrBlurAngle, double* ptrBlurWeights, bool doApplyBlur, short* ptrHashTable, vector<Vector<double>>& P );
 void segmentForwardModel( const Vector<double>& P1, const Vector<double>& P2, int k, double w, short* ptrHashTable);
+unsigned int read_fiberTRX( const unsigned char* trx_positions, int trx_pos_dtype, unsigned long long trx_n_vertices, const unsigned long long* trx_offsets, const unsigned int* trx_lengths, unsigned long long f, float fiber[3][MAX_FIB_LEN], float* ptrToVOXMM );
 unsigned int read_fiberTRK( FILE* fp, float fiber[3][MAX_FIB_LEN], int ns, int np );
 unsigned int read_fiberTCK( FILE* fp, float fiber[3][MAX_FIB_LEN] , float* toVOXMM );
 
 
 // ---------- Parallel fuction --------------
-int ICSegments( char* str_filename, int isTRK, int n_count, int nReplicas, int n_scalars, int n_properties, float* ptrToVOXMM,
+int ICSegments( char* str_filename, int tractogram_format, int n_count, int nReplicas, int n_scalars, int n_properties, float* ptrToVOXMM,
 double* ptrTDI , double* ptrBlurRho, double* ptrBlurAngle, double* ptrBlurWeights, bool* ptrBlurApplyTo, short* ptrHashTable, char* path_out,
-unsigned long long int offset, int idx, unsigned int startpos, unsigned int endpos );
+unsigned long long int offset, int idx, unsigned int startpos, unsigned int endpos,
+const unsigned char* trx_positions, int trx_pos_dtype, unsigned long long trx_n_vertices, const unsigned long long* trx_offsets, const unsigned int* trx_lengths );
 
 int ECSegments(float* ptrPEAKS, int Np, float vf_THR, int ECix, int ECiy, int ECiz,
     double** ptrTDI, short* ptrHashTable, char* path_out, double* ptrPeaksAffine, int idx);
@@ -109,12 +114,14 @@ int ISOcompartments(double** ptrTDI, char* path_out, int idx);
 // ===========================================
 
 int trk2dictionary(
-    char* str_filename, int data_offset, int Nx, int Ny, int Nz, float Px, float Py, float Pz, int n_count, int n_scalars, int n_properties,
+    char* str_filename, int tractogram_format, int data_offset, int Nx, int Ny, int Nz, float Px, float Py, float Pz, int n_count, int n_scalars, int n_properties,
     float fiber_shiftX, float fiber_shiftY, float fiber_shiftZ, float min_seg_len, float min_fiber_len, float max_fiber_len,
     float* ptrPEAKS, int Np, float vf_THR, int ECix, int ECiy, int ECiz,
     float* _ptrMASK, float* _ptrISO, double** ptrTDI, char* path_out, int c, double* ptrPeaksAffine,
     int nReplicas, double* ptrBlurRho, double* ptrBlurAngle, double* ptrBlurWeights, bool* ptrBlurApplyTo,
-    float* ptrToVOXMM, short* ptrHashTable, int threads_count, int verbose
+    float* ptrToVOXMM, short* ptrHashTable, int threads_count, int verbose,
+    const unsigned char* trx_positions, int trx_pos_dtype, unsigned long long trx_n_vertices,
+    const unsigned long long* trx_offsets, const unsigned int* trx_lengths
 )
 {
 
@@ -162,34 +169,24 @@ int trk2dictionary(
     Pos[threads_count] = n_count;
 
 
-    // Check the file extension
-    // -------------------------------------
-    int isTRK;
-
-    char *ext = strrchr(str_filename, '.');
-    if (strcmp(ext,".trk")==0) // for .trk file
-        isTRK = 1;
-    else if (strcmp(ext,".tck")==0) // for .tck file
-        isTRK = 0;
-        else
-        return 0;
-
-
     // Open tractogram file and compute the offset for each thread
     // -----------------------------------------------------------------
+    if ( tractogram_format < 0 || tractogram_format > 2 ) return 0;
     unsigned long long int current;
     unsigned long long int *OffsetArr = new unsigned long long int[threads_count]();
     int f = 0;
     float *Buff = new float[3]();
     int N;
 
-    FILE* fpTractogram = fopen(str_filename,"rb");
-    if (fpTractogram == NULL) return 0;
-    fseek( fpTractogram, data_offset, SEEK_SET ); // skip the header
+    FILE* fpTractogram = NULL;
+    if ( tractogram_format != 2 ) {
+        fpTractogram = fopen(str_filename,"rb");
+        if (fpTractogram == NULL) return 0;
+        fseek( fpTractogram, data_offset, SEEK_SET ); // skip the header
+        OffsetArr[0] = ftell( fpTractogram );
+    }
 
-    OffsetArr[0] = ftell( fpTractogram );
-
-    if(isTRK) {
+    if(tractogram_format == 0) {
         while( f != n_count) {
             fread( (char*)&N, 1, 4, fpTractogram ); // read the number of points in each streamline
             if( N >= MAX_FIB_LEN || N <= 0 ) return 0;   // check
@@ -204,7 +201,7 @@ int trk2dictionary(
                         OffsetArr[i] = current;
                 }
         }
-    } else {
+    } else if(tractogram_format == 1) {
 
         while( f != n_count ) {
 
@@ -225,8 +222,7 @@ int trk2dictionary(
 
     }
 
-    fclose(fpTractogram);
-
+    if (fpTractogram != NULL) fclose(fpTractogram);
 
 
     // ==========================================
@@ -243,9 +239,9 @@ int trk2dictionary(
     }
     // ---- Original ------
     for( int i = 0; i<threads_count; i++ ){
-        threads.push_back( thread( ICSegments, str_filename, isTRK, n_count, nReplicas, n_scalars, n_properties, ptrToVOXMM,
+        threads.push_back( thread( ICSegments, str_filename, tractogram_format, n_count, nReplicas, n_scalars, n_properties, ptrToVOXMM,
         ptrTDI[i] , ptrBlurRho, ptrBlurAngle, ptrBlurWeights, ptrBlurApplyTo, ptrHashTable, path_out, OffsetArr[i],
-        i, Pos[i], Pos[i+1]  ) );
+        i, Pos[i], Pos[i+1], trx_positions, trx_pos_dtype, trx_n_vertices, trx_offsets, trx_lengths ) );
     }
 
 
@@ -443,9 +439,10 @@ int ISOcompartments(double** ptrTDI, char* path_out, int threads)
 /*                                                Parallel Function                                                 */
 /********************************************************************************************************************/
 
-int ICSegments( char* str_filename, int isTRK, int n_count, int nReplicas, int n_scalars, int n_properties, float* ptrToVOXMM, double* ptrTDI, double* ptrBlurRho,
+int ICSegments( char* str_filename, int tractogram_format, int n_count, int nReplicas, int n_scalars, int n_properties, float* ptrToVOXMM, double* ptrTDI, double* ptrBlurRho,
 double* ptrBlurAngle, double* ptrBlurWeights, bool* ptrBlurApplyTo, short* ptrHashTable, char* path_out,
-unsigned long long int offset, int idx, unsigned int startpos, unsigned int endpos )
+unsigned long long int offset, int idx, unsigned int startpos, unsigned int endpos,
+const unsigned char* trx_positions, int trx_pos_dtype, unsigned long long trx_n_vertices, const unsigned long long* trx_offsets, const unsigned int* trx_lengths )
 {
 
     // Variables definition
@@ -486,9 +483,14 @@ unsigned long long int offset, int idx, unsigned int startpos, unsigned int endp
 
     // ---- Original -----
     // Open tractogram file
-    FILE* fpTractogram1 = fopen( str_filename,"rb" );
-    if ( fpTractogram1 == NULL ) return 0; // if there's no tractogram file, then return 0
-    fseek(fpTractogram1, offset, SEEK_SET);
+    FILE* fpTractogram1 = NULL;
+
+    if ( tractogram_format != 2 ) {
+        FILE* fp = fopen( str_filename, "rb" );
+        if ( fp == NULL ) return 0;
+        fseek(fp, offset, SEEK_SET);
+        fpTractogram1 = fp;
+    }
 
     tempTotFibers = 0;
     temp_totICSegments = 0;
@@ -496,14 +498,15 @@ unsigned long long int offset, int idx, unsigned int startpos, unsigned int endp
     int incr_old = 0;
     // Iterate over streamlines
 
-    for(int f=startpos; f<endpos; f++)
+    for(unsigned int f=startpos; f<endpos; f++)
     {
 
-        if ( isTRK )
+        if ( tractogram_format == 2 )
+            N = read_fiberTRX( trx_positions, trx_pos_dtype, trx_n_vertices, trx_offsets, trx_lengths, static_cast<unsigned long long>(f), fiber, ptrToVOXMM );
+        else if ( tractogram_format == 0 )
             N = read_fiberTRK( fpTractogram1, fiber, n_scalars, n_properties );
         else
-            N = read_fiberTCK( fpTractogram1, fiber , ptrToVOXMM );
-
+            N = read_fiberTCK( fpTractogram1, fiber, ptrToVOXMM );
 
         fiberForwardModel( fiber, N, nReplicas, ptrBlurRho, ptrBlurAngle, ptrBlurWeights, ptrBlurApplyTo[f], ptrHashTable, P );
 
@@ -564,7 +567,8 @@ unsigned long long int offset, int idx, unsigned int startpos, unsigned int endp
             }
         }
     }
-    fclose( fpTractogram1 );
+    if ( tractogram_format != 2 )
+        fclose( fpTractogram1 );
     fclose( pDict_TRK_norm );
     fclose( pDict_IC_f );
     fclose( pDict_IC_v );
@@ -868,6 +872,64 @@ bool rayBoxIntersection( Vector<double>& origin, Vector<double>& direction, Vect
     return true;
 }
 
+
+static inline float half_to_float(uint16_t h)
+{
+    const uint32_t sign = static_cast<uint32_t>(h >> 15);
+    const uint32_t exp  = static_cast<uint32_t>((h >> 10) & 0x1Fu);
+    const uint32_t mant = static_cast<uint32_t>(h & 0x3FFu);
+    uint32_t bits;
+    if ( exp == 0 ) {
+        if ( mant != 0 ) {
+            const float val = std::ldexp(static_cast<float>(mant), -24);
+            return sign ? -val : val;
+        }
+        bits = sign << 31;
+    } else if ( exp == 31 ) {
+        bits = (sign << 31) | (mant ? (0x7FC00000u | (mant << 13)) : 0x7F800000u);
+    } else {
+        bits = (sign << 31) | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float res;
+    std::memcpy(&res, &bits, sizeof(res));
+    return res;
+}
+
+unsigned int read_fiberTRX(
+    const unsigned char* trx_positions, int trx_pos_dtype, unsigned long long trx_n_vertices,
+    const unsigned long long* trx_offsets, const unsigned int* trx_lengths,
+    unsigned long long f, float fiber[3][MAX_FIB_LEN], float* ptrToVOXMM
+)
+{
+    const uint64_t start = trx_offsets[f];
+    const uint64_t N = trx_lengths[f];
+    if ( N == 0 || N >= MAX_FIB_LEN || trx_positions == NULL || start > trx_n_vertices || N > trx_n_vertices - start )
+        return 0;
+
+    const uint64_t elem_size = trx_pos_dtype == 0 ? 2ULL : (trx_pos_dtype == 1 ? 4ULL : 8ULL);
+    const unsigned char* base = trx_positions + start * 3ULL * elem_size;
+    for ( uint64_t i = 0; i < N; i++ ) {
+        float x, y, z;
+        const unsigned char* ptr = base + i * 3ULL * elem_size;
+        if ( trx_pos_dtype == 0 ) {
+            uint16_t raw[3];
+            std::memcpy(raw, ptr, sizeof(raw));
+            x = half_to_float(raw[0]); y = half_to_float(raw[1]); z = half_to_float(raw[2]);
+        } else if ( trx_pos_dtype == 1 ) {
+            float P[3];
+            std::memcpy(P, ptr, sizeof(P));
+            x = P[0]; y = P[1]; z = P[2];
+        } else {
+            double P[3];
+            std::memcpy(P, ptr, sizeof(P));
+            x = static_cast<float>(P[0]); y = static_cast<float>(P[1]); z = static_cast<float>(P[2]);
+        }
+        fiber[0][i] = x * ptrToVOXMM[0] + y * ptrToVOXMM[1] + z * ptrToVOXMM[2]  + ptrToVOXMM[3];
+        fiber[1][i] = x * ptrToVOXMM[4] + y * ptrToVOXMM[5] + z * ptrToVOXMM[6]  + ptrToVOXMM[7];
+        fiber[2][i] = x * ptrToVOXMM[8] + y * ptrToVOXMM[9] + z * ptrToVOXMM[10] + ptrToVOXMM[11];
+    }
+    return static_cast<unsigned int>(N);
+}
 
 // Read a fiber from file .trk
 unsigned int read_fiberTRK( FILE* fp, float fiber[3][MAX_FIB_LEN], int ns, int np )
