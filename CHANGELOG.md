@@ -1,6 +1,14 @@
 # Change Log
 ### All notable changes to `COMMIT` will be documented in this file.
 
+## `v3.0.0`<br>_2026-12-03_
+
+### 🛠️Changed
+- Improve the computation of replicas displacement for the blurred streamlines representation
+
+---
+---
+
 ## `v2.4.3`<br>_2026-05-12_
 
 ### 🛠️Changed
