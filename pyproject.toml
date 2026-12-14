@@ -16,7 +16,7 @@ dependencies = [
     "scipy>=1.10.1",
     "trx-python>=0.4.0"
 ]
-requires-python = ">=3.8"
+requires-python = ">=3.11"
 authors = [
     {name = "Alessandro Daducci", email = "alessandro.daducci@univr.it"}
 ]
