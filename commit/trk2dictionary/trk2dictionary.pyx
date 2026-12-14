@@ -18,6 +18,7 @@ import pickle
 from importlib import metadata
 import shutil
 import time
+import trx.trx_file_memmap
 
 logger = setup_logger('trk2dictionary')
 
@@ -25,12 +26,14 @@ logger = setup_logger('trk2dictionary')
 # Interface to actual C code
 cdef extern from "trk2dictionary_c.cpp":
     int trk2dictionary(
-        char* filename_tractogram, int data_offset, int Nx, int Ny, int Nz, float Px, float Py, float Pz, int n_count, int n_scalars,
+        char* filename_tractogram, int tractogram_format, int data_offset, int Nx, int Ny, int Nz, float Px, float Py, float Pz, int n_count, int n_scalars,
         int n_properties, float fiber_shiftX, float fiber_shiftY, float fiber_shiftZ, float min_seg_len, float min_fiber_len,  float max_fiber_len,
         float* ptrPEAKS, int Np, float vf_THR, int ECix, int ECiy, int ECiz,
         float* _ptrMASK, float* _ptrISO, double** ptrTDI, char* path_out, int c, double* ptrPeaksAffine,
         int nReplicas, double* ptrBlurRho, double* ptrBlurAngle, double* ptrBlurWeights, bool* ptrBlurApplyTo,
-        float* ptrTractsAffine, short* prtHashTable, int threads_count, int verbose
+        float* ptrTractsAffine, short* prtHashTable, int threads_count, int verbose,
+        const unsigned char* trx_positions, int trx_pos_dtype, unsigned long long trx_n_vertices,
+        const unsigned long long* trx_offsets, const unsigned int* trx_lengths
     ) nogil
 
 def _get_header( niiFILE ):
@@ -73,12 +76,16 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
     Parameters
     ----------
     filename_tractogram : string
-        Path to the tractogram (.trk or .tck) containing the streamlines to load.
+        Path to the tractogram (.trk, .tck or .trx) containing the streamlines to load.
+        Note: .trx files store coordinates in RASmm like .tck, so ``fiber_shift=0.5``
+        applies the same way. Compressed .trx archives are extracted to a temporary
+        folder by trx-python (controlled via the ``TRX_TMPDIR`` environment variable).
 
     TCK_ref_image: string
         When loading a .tck tractogram, path to the NIFTI file containing the information about
         the geometry to be used for the tractogram to load. If not specified, it will try to use
-        the information from filename_peaks or filename_mask.
+        the information from filename_peaks or filename_mask. Ignored for .trk and .trx files,
+        which store their own geometry.
 
     path_out : string
         Path to the folder for storing the sparse data structure. If not specified (default),
@@ -257,6 +264,7 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
 
     if filename_tractogram is None:
         logger.error( '"filename_tractogram" not defined' )
+    filename_tractogram = os.path.normpath( filename_tractogram )
 
     if path_out is None:
         path_out = dirname(filename_tractogram)
@@ -294,6 +302,8 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
         blur_clust_thr = np.array( [blur_clust_thr] )
 
     if blur_clust_thr[0]> 0:
+        if splitext(filename_tractogram)[1].lower() == ".trx":
+            logger.error( 'Streamline clustering ("blur_clust_thr" > 0) is not supported yet for .trx tractograms; convert to .tck first' )
         logger.subinfo( 'Reducing streamlines redundancy:', indent_char='*', indent_lvl=1)
         logger.subinfo( f'Input tractogram "{filename_tractogram}"', indent_lvl=2, indent_char='-' )
         input_hdr = nibabel.streamlines.load( filename_tractogram, lazy_load=True ).header
@@ -339,15 +349,83 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
 
     if not exists(filename_tractogram):
         logger.error( f'Tractogram file not found: {filename_tractogram}' )
-    extension = splitext(filename_tractogram)[1]
-    if extension != ".trk" and extension != ".tck":
-        logger.error( 'Invalid input file: only .trk and .tck are supported' )
-
-    hdr = nibabel.streamlines.load( filename_tractogram, lazy_load=True ).header
-
-
+    extension = splitext(filename_tractogram)[1].lower()
     if extension == ".trk":
+        tractogram_format = 0
+    elif extension == ".tck":
+        tractogram_format = 1
+    elif extension == ".trx":
+        tractogram_format = 2
+    else:
+        logger.error( 'Invalid input file: only .trx, .trk, and .tck are supported' )
+
+    cdef const unsigned char[::1] trx_pos_view = None
+    cdef const unsigned long long[::1] trx_off_view = None
+    cdef const unsigned int[::1] trx_len_view = None
+    cdef const unsigned char* ptrTrxPositions = NULL
+    cdef int trx_pos_dtype = 0
+    cdef unsigned long long trx_n_vertices = 0
+    cdef const unsigned long long* ptrTrxOffsets = NULL
+    cdef const unsigned int* ptrTrxLengths = NULL
+    trx_obj = None
+    positions = trx_pos_bytes = trx_offsets = trx_lengths = None
+
+    if extension == ".trx":
         logger.subinfo ( f'geometry taken from "{filename_tractogram}"', indent_lvl=3, indent_char='-' )
+        if TCK_ref_image is not None:
+            logger.warning( '"TCK_ref_image" is ignored for .trx files: the geometry is stored in the TRX header' )
+            TCK_ref_image = None
+        try:
+            trx_obj = trx.trx_file_memmap.load( filename_tractogram )
+        except Exception as e:
+            logger.error( f'Unable to load TRX file "{filename_tractogram}": {e}' )
+
+        hdr = trx_obj.header
+        affine = np.asarray( hdr["VOXEL_TO_RASMM"], dtype=np.float64 )
+        voxel_sizes = nibabel.affines.voxel_sizes(affine)
+
+        Nx = int(hdr['DIMENSIONS'][0])
+        Ny = int(hdr['DIMENSIONS'][1])
+        Nz = int(hdr['DIMENSIONS'][2])
+        Px, Py, Pz = voxel_sizes[0], voxel_sizes[1], voxel_sizes[2]
+
+        data_offset = 0
+        n_count = int(hdr['NB_STREAMLINES'])
+        n_scalars = 0
+        n_properties = 0
+        if n_count <= 0:
+            logger.error( 'TRX file contains 0 streamlines' )
+
+        positions = trx_obj.streamlines._data
+        if positions is None or positions.ndim != 2 or positions.shape[1] != 3 or not positions.flags['C_CONTIGUOUS']:
+            logger.error( 'Invalid TRX positions array: expected C-contiguous (N, 3)' )
+        if positions.dtype == np.dtype('<f2'):
+            trx_pos_dtype = 0
+        elif positions.dtype == np.dtype('<f4'):
+            trx_pos_dtype = 1
+        elif positions.dtype == np.dtype('<f8'):
+            trx_pos_dtype = 2
+        else:
+            logger.error( f'Unsupported TRX positions dtype: {positions.dtype}' )
+
+        trx_n_vertices = <unsigned long long>positions.shape[0]
+        if positions.size > 0:
+            trx_pos_bytes = positions.reshape(-1).view(np.uint8)
+            trx_pos_view = trx_pos_bytes
+            ptrTrxPositions = &trx_pos_view[0]
+
+        trx_offsets = np.ascontiguousarray( trx_obj.streamlines._offsets, dtype=np.uint64 )
+        trx_lengths = np.ascontiguousarray( trx_obj.streamlines._lengths, dtype=np.uint32 )
+        if trx_offsets.size != n_count or trx_lengths.size != n_count:
+            logger.error( 'Invalid TRX offsets/lengths size: does not match NB_STREAMLINES' )
+        trx_off_view = trx_offsets
+        trx_len_view = trx_lengths
+        ptrTrxOffsets = &trx_off_view[0]
+        ptrTrxLengths = &trx_len_view[0]
+    elif extension == ".trk":
+        logger.subinfo ( f'geometry taken from "{filename_tractogram}"', indent_lvl=3, indent_char='-' )
+        hdr = nibabel.streamlines.load( filename_tractogram, lazy_load=True ).header
+
         Nx = int(hdr['dimensions'][0])
         Ny = int(hdr['dimensions'][1])
         Nz = int(hdr['dimensions'][2])
@@ -369,6 +447,7 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
             else:
                 logger.error( 'TCK files do not contain information about the geometry. Use "TCK_ref_image" for that' )
         logger.subinfo ( f'geometry taken from "{TCK_ref_image}"', indent_lvl=3, indent_char='-' )
+        hdr = nibabel.streamlines.load( filename_tractogram, lazy_load=True ).header
 
         niiREF = nibabel.load( TCK_ref_image )
         niiREF_hdr = _get_header( niiREF )
@@ -405,11 +484,11 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
         logger.subinfo( f'{sum(blur_apply_to)} blurred streamlines', indent_lvl=3, indent_char='-' )
     blurApplyTo = blur_apply_to
 
-    # get toVOXMM matrix (remove voxel scaling from affine) in case of TCK
+    # get toVOXMM matrix (remove voxel scaling from affine) in case of TCK or TRX
     cdef float [:] toVOXMM
-    cdef float* ptrToVOXMM
-    if extension == ".tck":
-        M = _get_affine( niiREF ).copy()
+    cdef float* ptrToVOXMM = NULL
+    if extension == ".tck" or extension == ".trx":
+        M = _get_affine( niiREF ).copy() if extension == ".tck" else affine.copy()
         # float64 conversion added to comply with the new cast policy of numpy v2
         M[:3, :3] = M[:3, :3].dot( np.diag([np.float64(1)/Px,np.float64(1)/Py,np.float64(1)/Pz]) )
         toVOXMM = np.ravel(np.linalg.inv(M)).astype('<f4')
@@ -427,6 +506,8 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
         if ( Nx!=niiMASK.shape[0] or Ny!=niiMASK.shape[1] or Nz!=niiMASK.shape[2] or
             abs(Px-niiMASK_hdr['pixdim'][1])>1e-3 or abs(Py-niiMASK_hdr['pixdim'][2])>1e-3 or abs(Pz-niiMASK_hdr['pixdim'][3])>1e-3 ) :
             logger.warning( 'Dataset does not have the same geometry as the tractogram' )
+        if extension == ".trx" and not np.allclose( affine, _get_affine( niiMASK ) ):
+            logger.warning( 'Mask affine does not match the TRX VOXEL_TO_RASMM affine' )
         niiMASK_img = np.ascontiguousarray( np.asanyarray( niiMASK.dataobj ).astype(np.float32) )
         logger.subinfo( f'{np.count_nonzero(niiMASK_img)} non-zero voxels', indent_lvl=3, indent_char='-' )
         ptrMASK  = &niiMASK_img[0,0,0]
@@ -459,6 +540,8 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
         if ( Nx!=niiPEAKS.shape[0] or Ny!=niiPEAKS.shape[1] or Nz!=niiPEAKS.shape[2] or
             abs(Px-niiPEAKS_hdr['pixdim'][1])>1e-3 or abs(Py-niiPEAKS_hdr['pixdim'][2])>1e-3 or abs(Pz-niiPEAKS_hdr['pixdim'][3])>1e-3 ) :
             logger.warning( "Dataset does not have the same geometry as the tractogram" )
+        if extension == ".trx" and not np.allclose( affine, _get_affine( niiPEAKS ) ):
+            logger.warning( 'Peaks affine does not match the TRX VOXEL_TO_RASMM affine' )
         if niiPEAKS.shape[3] % 3 :
             logger.error( 'PEAKS dataset must have 3*k volumes' )
         if vf_THR < 0 or vf_THR > 1 :
@@ -491,6 +574,8 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
         if ( Nx!=niiISO.shape[0] or Ny!=niiISO.shape[1] or Nz!=niiISO.shape[2] or
             abs(Px-niiISO_hdr['pixdim'][1])>1e-3 or abs(Py-niiISO_hdr['pixdim'][2])>1e-3 or abs(Pz-niiISO_hdr['pixdim'][3])>1e-3 ) :
             logger.warning( 'Dataset does not have the same geometry as the tractogram' )
+        if extension == ".trx" and not np.allclose( affine, _get_affine( niiISO ) ):
+            logger.warning( 'ISO mask affine does not match the TRX VOXEL_TO_RASMM affine' )
         niiISO_img = np.ascontiguousarray( np.asanyarray( niiISO.dataobj ).astype(np.float32) )
         logger.subinfo( f'{np.count_nonzero(niiISO_img)} non-zero voxels', indent_lvl=3, indent_char='-' )
         ptrISO  = &niiISO_img[0,0,0]
@@ -531,12 +616,20 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
         pickle.dump(dictionary_info, dictionary_info_file, protocol=2)
 
     # calling actual C code
-    ret = trk2dictionary( filename_tractogram, data_offset,
-        Nx, Ny, Nz, Px, Py, Pz, n_count, n_scalars, n_properties,
-        fiber_shiftX, fiber_shiftY, fiber_shiftZ, min_seg_len, min_fiber_len, max_fiber_len,
-        ptrPEAKS, Np, vf_THR, -1 if flip_peaks[0] else 1, -1 if flip_peaks[1] else 1, -1 if flip_peaks[2] else 1,
-        ptrMASK, ptrISO, ptrTDI, path_temp, 1 if do_intersect else 0, ptrPeaksAffine,
-        nReplicas, &blurRho[0], &blurAngle[0], &blurWeights[0], &blurApplyTo[0], ptrToVOXMM, ptrHashTable, n_threads, verbose if not _in_notebook() else 0 );
+    try:
+        ret = trk2dictionary( filename_tractogram, tractogram_format, data_offset,
+            Nx, Ny, Nz, Px, Py, Pz, n_count, n_scalars, n_properties,
+            fiber_shiftX, fiber_shiftY, fiber_shiftZ, min_seg_len, min_fiber_len, max_fiber_len,
+            ptrPEAKS, Np, vf_THR, -1 if flip_peaks[0] else 1, -1 if flip_peaks[1] else 1, -1 if flip_peaks[2] else 1,
+            ptrMASK, ptrISO, ptrTDI, path_temp, 1 if do_intersect else 0, ptrPeaksAffine,
+            nReplicas, &blurRho[0], &blurAngle[0], &blurWeights[0], &blurApplyTo[0], ptrToVOXMM, ptrHashTable, n_threads, verbose if not _in_notebook() else 0,
+            ptrTrxPositions, trx_pos_dtype, trx_n_vertices, ptrTrxOffsets, ptrTrxLengths );
+    finally:
+        if trx_obj is not None:
+            trx_pos_view = trx_off_view = trx_len_view = None
+            positions = trx_pos_bytes = trx_offsets = trx_lengths = None
+            trx_obj.close()
+
     if ret == 0 :
         logger.warning( 'DICTIONARY not generated' )
         return None
@@ -615,7 +708,9 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
 
 
         # save TDI and MASK maps
-        if TCK_ref_image is not None:
+        if extension == ".trx":
+            TDI_affine = affine
+        elif TCK_ref_image is not None:
             TDI_affine = _get_affine( niiREF )
         elif filename_mask is not None :
             TDI_affine = _get_affine( niiMASK )
