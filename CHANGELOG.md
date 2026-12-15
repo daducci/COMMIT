@@ -8,6 +8,7 @@
 
 ### 🐛Fixed
 - Added check on empty lesion mask
+- Minor fixes and improvements
 
 ---
 ---
