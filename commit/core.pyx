@@ -296,7 +296,12 @@ cdef class Evaluation :
         # Check if a mask was provided to restrict ISO compartments (and if the model supports it)
         if self.dictionary_info['iso_mask']:
             if  self.model.id == 'ScalarMap':
-                self.model.lesion_mask = True
+                iso_vox = np.fromfile(pjoin(self.get_config('TRACKING_path'),  'dictionary_ISO_v.dict'), dtype=np.uint32)
+                if iso_vox.size > 0:
+                    self.model.lesion_mask = True
+                else:
+                    self.model.lesion_mask = False
+                    logger.warning('No lesion voxels kept in the dictionary. Proceeding without lesion compartment.')
             # else:
             #     logger.error('Lesion mask is not compatible with the selected model. Please use "ScalarMap" model.')
 
