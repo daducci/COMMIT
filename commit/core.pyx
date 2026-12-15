@@ -1755,22 +1755,8 @@ cdef class Evaluation :
                     logger.error( 'Stat not allowed. Possible values: sum, mean, median, min, max, all' )
 
             # scale output weights if blur was used
-            if "tractogram_centr_idx" in self.dictionary_info.keys():
-                ordered_idx = self.dictionary_info["tractogram_centr_idx"].astype(np.int64)
-                unravel_weights = np.zeros( self.dictionary_info['n_count'], dtype=np.float64)
-                unravel_weights[ordered_idx] = self.DICTIONARY['TRK']['kept'].astype(np.float64)
-                temp_weights = unravel_weights[ordered_idx]
-                if self.dictionary_info['blur_gauss_extent'] > 0 or self.dictionary_info['blur_core_extent'] > 0:
-                    temp_weights[temp_weights>0] = xic[self.DICTIONARY['TRK']['kept']>0] * self.DICTIONARY['TRK']['lenTot'] / self.DICTIONARY['TRK']['len']
-                    unravel_weights[ordered_idx] = temp_weights
-                    xic = unravel_weights
-                else:
-                    temp_weights[temp_weights>0] = xic[self.DICTIONARY['TRK']['kept']>0]
-                    unravel_weights[ordered_idx] = temp_weights
-                    xic = unravel_weights
-            else:
-                if self.dictionary_info['blur_gauss_extent'] > 0 or self.dictionary_info['blur_core_extent'] > 0:
-                    xic[ self.DICTIONARY['TRK']['kept']==1 ] *= self.DICTIONARY['TRK']['lenTot'] / self.DICTIONARY['TRK']['len']
+            if self.dictionary_info['blur_gauss_extent'] > 0 or self.dictionary_info['blur_core_extent'] > 0:
+                xic[ self.DICTIONARY['TRK']['kept']==1 ] *= self.DICTIONARY['TRK']['lenTot'] / self.DICTIONARY['TRK']['len']
 
         # call (potential) postprocessing required by the specific model
         #TODO: in this the right place to call such a function?
