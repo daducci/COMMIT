@@ -3,8 +3,14 @@
 
 ## `v3.0.0`<br>_2026-12-09_
 
+### 🛠️Changed
+- Removed clustering functionality from `trk2dictionary.run()`
+
 ### 🐛Fixed
 - Added check on empty lesion mask
+
+---
+---
 
 ## `v2.4.3`<br>_2026-05-12_
 
