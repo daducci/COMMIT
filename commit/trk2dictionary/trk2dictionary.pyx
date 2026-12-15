@@ -350,10 +350,13 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
     if Nx >= 2**16 or Nz >= 2**16 or Nz >= 2**16 :
         logger.error( 'The max dim size is 2^16 voxels' )
 
+    if (blur_gauss_extent > 0 or blur_core_extent > 0) and n_count > 750000:
+        logger.warning('Large number of streamlines with blur applied: be sure that you provided the tractogram after filtering redundant streamlines using clustering')
+
     # check copmpatibility between blurApplyTo and number of streamlines
     if blur_apply_to is None:
         blur_apply_to = np.repeat([True], n_count)
-    else :
+    else:
         if blur_apply_to.size != n_count :
             logger.error( '"blur_apply_to" must have one value per streamline' )
         logger.subinfo( f'{sum(blur_apply_to)} blurred streamlines', indent_lvl=3, indent_char='-' )
