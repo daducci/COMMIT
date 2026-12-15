@@ -340,6 +340,9 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
         n_scalars = 0
         n_properties = 0
 
+    if n_count == 0:
+        logger.error( 'No streamlines found in the tractogram' )
+
     if n_threads > n_count:
         logger.warning( 'Reducing the number of threads to the number of streamlines' )
         n_threads = n_count
