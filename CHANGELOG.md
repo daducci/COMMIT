@@ -6,6 +6,9 @@
 ### 🛠️Changed
 - Improve the computation of replicas displacement for the blurred streamlines representation
 
+### 🐛Fixed
+- Added check on empty lesion mask
+
 ---
 ---
 
