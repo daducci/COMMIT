@@ -9,7 +9,6 @@ import os
 from os.path import join, exists, splitext, dirname, isdir, isfile
 from os import makedirs, remove
 import amico
-from dicelib.clustering import run_clustering
 from dicelib.ui import _in_notebook
 from dicelib.ui import ProgressBar, setup_logger
 from dicelib import ui
@@ -61,10 +60,9 @@ cpdef compute_tdi( np.uint32_t[::1] v, np.float32_t[::1] l, int nx, int ny, int 
 
 cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filename_mask=None, filename_iso_mask=None,
             do_intersect=True, fiber_shift=0, min_seg_len=1e-3, min_fiber_len=0.0, max_fiber_len=250.0,
-            vf_THR=0.1, peaks_use_affine=False, flip_peaks=[False,False,False], blur_clust_groupby=None,
-            blur_clust_thr=0, blur_spacing=0.25, blur_core_extent=0.0, blur_gauss_extent=0.0,
-            blur_gauss_min=0.1, blur_apply_to=None, TCK_ref_image=None, ndirs=500, n_threads=-1,
-            keep_temp=False, verbose=3
+            vf_THR=0.1, peaks_use_affine=False, flip_peaks=[False,False,False], 
+            blur_spacing=0.25, blur_core_extent=0.0, blur_gauss_extent=0.0, blur_gauss_min=0.1, blur_apply_to=None, 
+            TCK_ref_image=None, ndirs=500, n_threads=-1, keep_temp=False, verbose=3
             ):
     """Perform the conversion of a tractoram to the sparse data-structure internally
     used by COMMIT to perform the matrix-vector multiplications with the operator A
@@ -140,9 +138,6 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
 
     blur_apply_to: array of bool
         For each input streamline, decide whether blur is applied or not to it (default : None, meaning apply to all).
-
-    blur_clust_thr: float
-        Clustering threshold used to remove redundant streamlines from the input tractogram
 
     ndirs : int
         Number of orientations on the sphere used to discretize the orientation of each
@@ -290,44 +285,6 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
 
     logger.subinfo( f'Using parallel computation with {n_threads} threads', indent_char='-', indent_lvl=2 )
 
-    if np.isscalar(blur_clust_thr):
-        blur_clust_thr = np.array( [blur_clust_thr] )
-
-    if blur_clust_thr[0]> 0:
-        logger.subinfo( 'Reducing streamlines redundancy:', indent_char='*', indent_lvl=1)
-        logger.subinfo( f'Input tractogram "{filename_tractogram}"', indent_lvl=2, indent_char='-' )
-        input_hdr = nibabel.streamlines.load( filename_tractogram, lazy_load=True ).header
-        input_n_count = int(input_hdr['count'])
-
-        extension = splitext(filename_tractogram)[1]
-
-        if filename_mask is None and TCK_ref_image is None:
-            if extension == ".tck":
-                logger.error( 'TCK files do not contain information about the geometry. Use "TCK_ref_image" for that' )
-            else:
-                logger.error( 'Unknown file extension. Use "filename_mask" or "TCK_ref_image" for that' )
-
-        input_tractogram = os.path.basename(filename_tractogram)[:len(os.path.basename(filename_tractogram))-4]
-        filename_out = join( path_out, f'{input_tractogram}_clustered_thr_{float(blur_clust_thr[0])}.tck' )
-
-        if blur_clust_groupby:
-            hdr = nibabel.streamlines.load( filename_tractogram, lazy_load=True ).header
-            temp_idx = np.arange(int(hdr['count']))
-            log_list = []
-            ret_subinfo = logger.subinfo(f'Clustering with threshold = {blur_clust_thr[0]}', indent_lvl=2, indent_char='-', with_progress=verbose>2)
-            with ProgressBar(disable=verbose<3, hide_on_exit=True, subinfo=ret_subinfo, log_list=log_list):
-                idx_centroids, _ = run_clustering(tractogram_in=filename_tractogram, tractogram_out=filename_out,
-                                            temp_folder=path_temp, atlas=blur_clust_groupby, clust_thr=blur_clust_thr[0],
-                                            n_threads=n_threads, keep_temp_files=True, force=True, verbose=1, log_list=log_list)
-        else:
-            log_list = []
-            ret_subinfo = logger.subinfo(f'Clustering with threshold = {blur_clust_thr[0]}', indent_lvl=2, indent_char='-', with_progress=verbose>2)
-            with ProgressBar(disable=verbose<3, hide_on_exit=True, subinfo=ret_subinfo, log_list=log_list):
-                idx_centroids, _ = run_clustering(tractogram_in=filename_tractogram, tractogram_out=filename_out,
-                                            temp_folder=path_temp, clust_thr=blur_clust_thr[0],
-                                            keep_temp_files=True, force=True, verbose=1)
-        filename_tractogram = filename_out
-
 
     # Load data from files
     logger.subinfo( 'Loading data:', indent_char='*', indent_lvl=1 )
@@ -383,23 +340,26 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
         n_scalars = 0
         n_properties = 0
 
+    if n_count == 0:
+        logger.error( 'No streamlines found in the tractogram' )
+
     if n_threads > n_count:
         logger.warning( 'Reducing the number of threads to the number of streamlines' )
         n_threads = n_count
 
     logger.subinfo( f'{Nx} x {Ny} x {Nz}', indent_lvl=3, indent_char='-' )
     logger.subinfo( f'{Px:.3f} x {Py:.3f} x {Pz:.3f}', indent_lvl=3, indent_char='-' )
-    if blur_clust_thr[0]> 0:
-        logger.subinfo( f'{input_n_count} streamlines', indent_lvl=3, indent_char='-' )
-    else:
-        logger.subinfo( f'{n_count} streamlines', indent_lvl=3, indent_char='-' )
+    logger.subinfo( f'{n_count} streamlines', indent_lvl=3, indent_char='-' )
     if Nx >= 2**16 or Nz >= 2**16 or Nz >= 2**16 :
         logger.error( 'The max dim size is 2^16 voxels' )
+
+    if (blur_gauss_extent > 0 or blur_core_extent > 0) and n_count > 750000:
+        logger.warning('Large number of streamlines with blur applied: be sure that you provided the tractogram after filtering redundant streamlines using clustering')
 
     # check copmpatibility between blurApplyTo and number of streamlines
     if blur_apply_to is None:
         blur_apply_to = np.repeat([True], n_count)
-    else :
+    else:
         if blur_apply_to.size != n_count :
             logger.error( '"blur_apply_to" must have one value per streamline' )
         logger.subinfo( f'{sum(blur_apply_to)} blurred streamlines', indent_lvl=3, indent_char='-' )
@@ -501,11 +461,6 @@ cpdef run( filename_tractogram=None, path_out=None, filename_peaks=None, filenam
     # write dictionary information info file
     dictionary_info = {}
     dictionary_info['filename_tractogram'] = filename_tractogram
-    if blur_clust_thr[0]> 0:
-        idx_centroids = np.array(idx_centroids, dtype=np.uint32)
-        dictionary_info['n_count'] = input_n_count
-        dictionary_info['tractogram_centr_idx'] = idx_centroids
-
     dictionary_info['iso_mask'] = True if filename_iso_mask is not None else False
     dictionary_info['TCK_ref_image'] = TCK_ref_image
     dictionary_info['path_out'] = path_out

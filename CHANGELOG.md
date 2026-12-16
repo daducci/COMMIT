@@ -6,8 +6,15 @@
 ### 🛠️Changed
 - Improve the computation of replicas displacement for the blurred streamlines representation
 
+### 🛠️Changed
+- Removed clustering functionality from `trk2dictionary.run()`
+
 ### 🐛Fixed
 - Added check on empty lesion mask
+- Minor fixes and improvements
+
+---
+---
 
 ---
 ---
